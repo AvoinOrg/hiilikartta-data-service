@@ -6,17 +6,16 @@ Key points:
 * The endpoint reads the zip with ``geopandas.read_file`` and then force-sets
   CRS to EPSG:4326 **without reprojecting**, so the GeoJSON we emit must already
   be in EPSG:4326 lon/lat.
-* Each feature needs the plan-level properties the UI and calculator expect
-  (``id``, ``area_ha``, ``name``, ``zoning_code``, ``geometry_mode``,
-  ``selected``). Most real gpkg sources (kaava layers, etc.) do not carry a
-  valid ``zoning_code`` — the ``--zoning-code`` / ``--landuse`` overrides fix
-  that for every feature at once so calculations become deterministic.
+* The converter replaces the source properties and generates new feature IDs.
+  The calculator uses ``zoning_code`` for new vegetation rates and recomputes
+  area from the geometry. The same zoning code and optional land-use shares
+  apply to every feature in the generated fixture.
 
 Usage example::
 
     python tests/data/gpkg_to_testdata.py \\
         tests/data/test_data_2026_04_15.gpkg \\
-        tests/data/test_data_2026_04_15.zip \\
+        /tmp/hiilikartta-example.zip \\
         --zoning-code AK \\
         --landuse 20,40,30,10
 
@@ -104,8 +103,7 @@ def convert(
     # Areas: compute in EPSG:3067 (Finnish TM35FIN) because source data is FI.
     area_ha = gdf.to_crs("EPSG:3067").area / 10_000.0
 
-    # Build the flat property set the plan ingestion expects. We strip all
-    # original columns; the calculator only uses these.
+    # Include the display properties used by the UI alongside calculation inputs.
     features = []
     for idx, (row_idx, row) in enumerate(gdf.iterrows()):
         feature_id = str(uuid.uuid4())

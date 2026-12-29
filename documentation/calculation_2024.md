@@ -1,6 +1,6 @@
 # Carbon Calculation (Per Area) – Legacy Implementation
 
-This document describes the previous calculation approach (zoning multipliers + `Mabp`). The newer implementation is documented in `calculation_2025.md`, and the latest implementation is documented in `calculation_2026_03.md`.
+This page records the 2024 model with zoning multipliers and `Mabp`. See the [2025 snapshot](calculation_2025.md) for the next version and the [2026 calculation guide](calculation_2026_03.md) for the active model.
 
 This document explains what happens when the backend calculates carbon estimates for a single “area” (one polygon feature), what data is required, what is computed first, and where each step happens in the codebase.
 

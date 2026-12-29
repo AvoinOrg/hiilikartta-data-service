@@ -1,352 +1,188 @@
-# Carbon Calculation Specification – 2026-03
+# How Hiilikartta calculates carbon stocks
 
-Previous snapshots:
+This guide describes the 2026 model in [the backend calculator](../app/calculator/calculator.py). The [2025](calculation_2025.md) and [2024](calculation_2024.md) guides describe earlier models.
 
-- `calculation_2025.md`: 2025 implementation snapshot
-- `calculation_2024.md`: legacy pre-2025 model
+## Reading a report
 
-This document describes the latest implemented 2026-03 calculation model for a single area reservation (one polygon feature). It supersedes the earlier 2026 draft that described separate biomass and soil files per scenario.
+Each point is the **stock** stored in vegetation or soil in that year. To find the change between two years, subtract the earlier stock from the later one. To estimate the effect of a plan, compare the two series **in the same year**, using the same forestry scenario.
 
-The calculation loads each source table by its concrete filename. The current files are:
+| Report series | Meaning |
+| --- | --- |
+| `nochange` · Ilman kaavaa | Existing land use continues. Forests still follow the selected management scenario. |
+| `planned` · Kaava | The plan changes land cover after the calculation year. The share left in its existing use still follows the same forestry scenario. |
 
-- `data/Hiilikartta_Veg_20260415.csv`
-- `data/Hiilikartta_Soil_20260415.csv`
-- `data/Hiilikartta_Kasvillisuuden_ja_maaperan_hiilensidonta_kayttotarkoitusluokittain_20260420.csv`
+Both series start at the same modeled stock. The first point is the worker's calendar year. Later points are the five-year milestones from 2030 through 2080 that are strictly later than that year. A run in 2026 reports 2026, 2030, 2035 and so on. A run in 2030 starts at 2030 and next reports 2035.
 
-Terminology:
+The plan's `forestry_scenario` selects the `Scen` rows in both forest tables. Each selection produces **both** report series.
 
-- `nochange` = `Ilman kaavaa`
-- `planned` = `Kaava`
+| ID | Management | How the model treats an unusually high inventory stock |
+| --- | --- | --- |
+| `1` (default) | Managed forest · talousmetsä | May infer a harvest in 2021 under the [rule below](#when-the-model-infers-a-harvest). |
+| `2` | No logging | Uses scenario 2 curves directly without the harvest test. |
+| `3` | Recreational forest · virkistysmetsä | Uses scenario 3 curves directly without the harvest test. |
 
-## What Changed From 2025
-
-1. Biomass curves are now stored in a single final table: `data/Hiilikartta_Veg_20260415.csv`.
-2. Soil curves are now stored in a single final table: `data/Hiilikartta_Soil_20260415.csv`.
-3. The scenario is no longer derived from the filename. It is matched from the `Scen` column inside those tables.
-4. Curve selection no longer uses `Structure`, `Regime`, or `Rotation`. The lookup key is now `(Scen, Region, Maingroup, Soiltype, Drainage, Fertility, Species, InitAge)`.
-5. Curve rows are selected by `InitAge` bucket using the segment `Age`. The chosen bucket is the largest available `InitAge` that does not exceed the segment age. The starting position on the selected row is `year(Age - InitAge)` — for example, `Age = 47` uses the `InitAge = 30` row starting at `year17`, and `Age = 53` uses the `InitAge = 50` row starting at `year3`.
-6. Forestry scenario `1` has a cut-reset rule. The rule fires on a segment when both `segment_carbon >= (2/3) * MaxCarbon` and `segment_carbon >= 3 * curve_value_at_current_position`. When it fires, both the biomass curve and the soil curve jump to the `InitAge = 0` row of the same categorical key at `year0`. Otherwise the initially matched curve is kept.
-7. `MaxCarbon` is read from the `Hiilikartta_Veg_20260415.csv` row matched for scenario `1` and is used only by that scenario. The `MaxCarbon` column is not consulted for scenarios `2` or `3`, regardless of the value stored there.
-8. Powerline-specific biomass rows are now available in the same final tables via `Maingroup = 4`.
-9. Biomass and soil curves are used as relative curves. The percentage change between the base-year curve value and the reporting-year curve value is applied to the actual carbon stock of the segment.
-10. The changed-land coefficient table was renamed: column `Luokka_jarjnro` became `Luokka_jarjestys`, and the four sequestration columns are now stored in `t_C` instead of `t_CO2` (they are converted to `tCO2` with the usual `44/12` factor). The per-row lookup key `(Maakunta, Lyhenne)` is unchanged and is still resolved from the plan's polygon region.
-11. The reporting horizon now ends at 2080. `planned` and `nochange` return exactly the same values for `current_year`, and differences begin at the first milestone year, which is 2030.
+Source stocks use tonnes of carbon per hectare (tC/ha). Multiply by hectares and by `44/12` to express the stored carbon as tonnes of CO₂ (tCO₂). A stock of 96 tC/ha equals 352 tCO₂/ha. Annual rates have an additional time unit, such as tC/ha/year.
 
 ## Inputs
 
-### Request-level inputs
+[Upload a plan](../README.md#typical-client-flow) as a zipped vector dataset. Supply polygon or multipolygon coordinates in **EPSG:4326** (longitude, latitude). The [upload handler](../app/main.py) assigns this CRS even when the file declares another one. Reproject other data before uploading. The service filters out non-polygons, attempts to repair invalid geometries with `buffer(0)` and computes area in EPSG:3067. It recalculates area from the geometry.
 
-`POST /calculation` accepts:
+Each feature needs a `zoning_code`. Provide a stable `id` to identify the feature in the report. The optional percentages describe shares of the whole feature. They do not locate the buildings or new vegetation within it.
 
-- `id`
-- `visible_id`
-- `name`
-- `forestry_scenario` (optional integer scenario id, default `1`)
-- `file` (`multipart/form-data`, zipped vector dataset)
+| Property | Finnish alias | Default | Effect in future planned years |
+| --- | --- | ---: | --- |
+| `landuse_built` | `rakennettu` | 0 | Contributes zero vegetation and soil stock. |
+| `landuse_existing` | `aiempi_maanpeite` | 100 | Retains this fraction of the projected no-plan stocks. |
+| `landuse_new_open_vegetation` | `uusi_avoin_kasvipeite` | 0 | Retains a share of the 2023 soil and accrues open-cover uptake. |
+| `landuse_new_tree_vegetation` | `uusi_puustoinen_kasvipeite` | 0 | Retains a share of the 2023 soil and accrues tree-cover uptake. |
+| `soil_change_new_vegetation_pct` | `maaperan_muutos_uuden_kasvipeitteen_alueilla` | 0 | Reduces the soil inherited by **both** new vegetation shares. A value of 30 retains 70% of that stock. |
 
-The selected forestry scenario is stored on the plan row and reused by the worker.
+Omit all four land-use properties to keep 100% existing cover. If you include any, supply all four for every feature, including zeros. Each must be between 0 and 100. The calculator accepts totals within 0.000001 percentage points of 100 as supplied, normalizes larger deviations up to 0.01 points, and rejects larger discrepancies. The soil-loss percentage is separate from the sum and ranges from 0 to 100.
 
-Scenario meanings:
+The calculator also accepts each Finnish alias with its first letter capitalized. A usable English value takes precedence. Use numeric values or dot decimals for feature properties. The comma-decimal support described below applies to the model files.
 
-- `1`: default forestry scenario with cut-detection fallback
-- `2`: forestry scenario 2
-- `3`: forestry scenario 3
+## The no-plan calculation
 
-The current final curve tables expose `Scen` values `1`, `2`, and `3`.
+### How much land contributes
 
-### Feature-level inputs
+The [GIS query](../app/db/gis.py) uses two aligned 16 m raster grids in EPSG:3067. Tiles within each layer must be non-overlapping. The two layers can have different tile boundaries.
 
-Each input feature must include:
+| Source | Use |
+| --- | --- |
+| `luke_mvmisegmentit_id_kokomaa` | Assigns cells to forest segments. |
+| `luke_mvmisegmentit_muuttujat_kokomaa` | Supplies 2021 segment `Age`, `Carbon` in tC/ha and the attributes used to select curves. |
+| `hiilikartta_maaperanhiili_2023_tcha` | Supplies 2023 soil stock in tC/ha, including land outside forest segments. |
+| `maakunta` | Selects the region for new vegetation rates by greatest intersection area. |
 
-- `geometry`: polygon or multipolygon (input assumed EPSG:4326, reprojected to EPSG:3067 for area math)
-- `zoning_code`: land-use code used for planned-scenario sequestration coefficients
+The query clips each grid with a one-cell margin to avoid dropping partially covered rows, joins cells by feature and grid coordinates, and measures overlap against the original geometry. A cell can contribute soil without a forest segment, or biomass without a valid soil sample.
 
-Optional feature properties:
+- **Soil** always uses the exact area inside the polygon, including partial cells.
+- **Biomass** uses the exact area up to and including 5 ha. Above 5 ha it counts 0.0256 ha for each cell whose center lies inside or on the boundary. The threshold uses the sum of input areas in one calculator call. The [worker](../app/saq_worker.py) normally submits one feature at a time.
 
-- `landuse_built`
-- `landuse_new_open_vegetation`
-- `landuse_new_tree_vegetation`
-- `landuse_existing`
-- Finnish aliases for the four land-use fields
-- `soil_change_new_vegetation_pct`
-- Finnish aliases for the soil-change field
+The 2021 vegetation raster is a legacy source. The current model takes biomass from the segment inventory.
 
-If none of the land-use share fields are provided, the implementation defaults to:
+### Selecting a forest curve
 
-- `landuse_built = 0`
-- `landuse_new_open_vegetation = 0`
-- `landuse_new_tree_vegetation = 0`
-- `landuse_existing = 100`
+The calculator matches biomass and soil independently using `(Scen, Region, Maingroup, Soiltype, Drainage, Fertility, Species)`. The segment supplies `Region`. The feature's `maakunta` lookup is used separately for changed-land rates.
 
-The land-use shares must sum to 100, allowing only a small normalization drift.
+For each matched key, choose the largest `InitAge` no greater than the stand's 2021 age. If that age is below every available bucket, choose the smallest. For a reporting year `y`, read the column at
 
-## GIS and File Inputs
-
-### Raster datasets
-
-- Vegetation carbon raster: `hiilikartta_kasvillisuudenhiili_2021_tcha`
-- Soil carbon raster: `hiilikartta_maaperanhiili_2023_tcha`
-
-The vegetation raster is a 2021 GIS source dataset, but the latest biomass calculation does not use it directly for stock scaling or cut detection. Biomass actual stock comes from the segment variables table instead.
-
-Both rasters and the segment `Carbon` column store values in `tC/ha`. All carbon stocks are converted to `tCO2` using:
-
-`c_to_co2 = 44 / 12`
-
-Source years:
-
-- vegetation raster dataset year: `2021`
-- soil raster stock year: `2023`
-
-### Segment data
-
-- Segment-id raster: `luke_mvmisegmentit_id_kokomaa`
-- Segment variables table: `luke_mvmisegmentit_muuttujat_kokomaa`
-
-The segment variables table provides the current forest attributes, including:
-
-- `Age`, used for `InitAge` bucket selection
-- `Carbon` (`tC/ha`), used in scenario-1 cut detection and as the actual biomass carbon stock for percentage scaling (converted to `tCO2` like all other carbon stocks)
-
-Source year:
-
-- segment variables year: `2021`
-
-### Region enrichment
-
-- Region table: `maakunta`
-- Geometry column: `geom`
-- Region code column: `natcode`
-
-For each polygon, the calculation selects the `maakunta` row with the largest intersection area.
-
-### Curve files
-
-- `data/Hiilikartta_Veg_20260415.csv`
-- `data/Hiilikartta_Soil_20260415.csv`
-
-Both files are delivered as semicolon-separated CSV. Column layout:
-
-- `Scen, Region, Maingroup, Soiltype, Drainage, Fertility, Species, InitAge, MaxCarbon, year0..year85` for the biomass file
-- `Scen, Region, Maingroup, Soiltype, Drainage, Fertility, Species, InitAge, year0..year85` for the soil file (no `MaxCarbon` column)
-
-The vegetation and soil curve tables are treated as relative curves indexed by `InitAge` and `yearN`. The filename date is not used directly in the calculation.
-
-Changed-land annual coefficients:
-
-- `data/Hiilikartta_Kasvillisuuden_ja_maaperan_hiilensidonta_kayttotarkoitusluokittain_20260420.csv`
-
-Column layout:
-
-- `Maakunta, Luokka_jarjestys, Luokka, Lyhenne, Uusi_avoin_kasvillisuus_kasvillisuuden_hiilensidonta_t_C, Uusi_puustoinen_kasvillisuus_kasvillisuuden_hiilensidonta_t_C, Uusi_avoin_kasvillisuus_maaperan_hiilensidonta_t_C, Uusi_puustoinen_kasvillisuus_maaperan_hiilensidonta_t_C`
-
-The four sequestration columns are annual rates in `t_C/ha/yr` and are converted to `tCO2/ha/yr` with `c_to_co2 = 44 / 12` before they are applied.
-
-## Curve Matching Rules
-
-### Biomass and soil curve key
-
-Rows are matched using:
-
-- `Scen`
-- `Region`
-- `Maingroup`
-- `Soiltype`
-- `Drainage`
-- `Fertility`
-- `Species`
-
-For a matched categorical key, the calculation then chooses the `InitAge` bucket:
-
-- select the largest available `InitAge` that is less than or equal to the segment `Age`
-- if the segment age is smaller than every bucket, use the smallest bucket
-- if the segment age is larger than every bucket, use the largest bucket
-
-The starting position on the selected row is `year(Age - InitAge)`.
-
-Examples with the current files:
-
-- `Age = 47` uses the `InitAge = 30` row and starts at `year17`
-- `Age = 53` uses the `InitAge = 50` row and starts at `year3`
-- `Age = 84` uses the `InitAge = 50` row and starts at `year34`
-- `Age = 85` uses the `InitAge = 85` row and starts at `year0`
-
-### Relative-time interpretation and percentage scaling
-
-The selected curve row is treated as a relative-time series. The segment is placed on the row at the starting column that corresponds to its current age, and reporting years then advance column by column from that start.
-
-Let:
-
-- `age_base` = segment `Age` from segment variables, interpreted as age in 2021
-- `init_age` = selected `InitAge`
-- `offset(year) = age_base + (year - 2021) - init_age`
-- if the forestry cut-reset rule fires (see below), both the biomass and soil curves switch to the `InitAge = 0` row of the same categorical key and the starting column becomes `year0` at the 2021 segment-data year. Offsets then become `offset(year) = year - 2021`.
-
-Biomass uses the segment-table carbon value from 2021 as the actual stock.
-
-- biomass curve base value at 2021 is `curve(offset(2021))`
-- biomass curve value at reporting year `year` is `curve(offset(year))`
-- biomass scale factor is `curve(offset(year)) / curve(offset(2021))`
-- actual biomass carbon stock at reporting year `year` is:
-
-  `segment_carbon_2021 * (curve(offset(year)) / curve(offset(2021)))`
-
-Soil uses the actual soil raster stock from 2023 as the actual stock.
-
-- soil curve base value at 2023 is `curve(age_base + (2023 - 2021) - init_age)`
-- soil curve value at reporting year `year` is `curve(offset(year))`
-- soil scale factor is `curve(offset(year)) / curve(age_base + (2023 - 2021) - init_age)`
-- actual soil carbon stock at reporting year `year` is:
-
-  `soil_carbon_2023 * (curve(offset(year)) / curve(age_base + (2023 - 2021) - init_age))`
-
-If the cut-reset rule moves the soil curve to the `InitAge = 0` row at `year0`, the actual soil stock source is still the 2023 soil raster. In that case the soil base curve point is `year2` on the reset curve, because `2023 - 2021 = 2`.
-
-Offsets are clamped to the available `year0..yearN` series range.
-
-The key idea is that the absolute numbers on the curves are not used as stocks — only the percentage change between the base-year column and the reporting-year column is used, and that percentage is then applied to the actual segment stock from the source data.
-
-## Forestry Cut-Reset Rule
-
-The cut-reset rule applies only to forestry scenario `1`. Scenarios `2` and `3` skip this step entirely and never consult the `MaxCarbon` column. The rule is designed to detect segments where the current standing biomass looks unrealistically high for the selected curve, which usually means the stand has effectively been cut or the curve does not describe the true history of the stand well enough.
-
-For each segment inside the polygon (scenario `1` only):
-
-1. Read the segment carbon value from `luke_mvmisegmentit_muuttujat_kokomaa.Carbon`.
-2. Match the initial biomass curve row using the full categorical key and the `InitAge` bucket chosen from the segment age.
-3. Read `MaxCarbon` for that row.
-4. Evaluate `expected_curve_value_at_current_position = curve(offset(2021))` on the initially matched biomass row — that is, the biomass value the curve assigns to the segment at its current age.
-
-The rule fires on a segment when both of the following are true:
-
-- `segment_carbon >= (2 / 3) * MaxCarbon`
-- `segment_carbon >= 3 * expected_curve_value_at_current_position`
-
-When it fires:
-
-- the biomass calculation keeps the same categorical key but switches to the `InitAge = 0` row of that key at `year0`
-- the soil calculation also switches to the `InitAge = 0` row of the same key at `year0`
-
-Important details:
-
-- the comparison uses the segment-table `Carbon` value, not vegetation raster data
-- there is no extra `0.5` multiplier applied during this comparison
-- after switching, the curve offset is reset to `year0` at the 2021 segment-data year
-- if either required `InitAge = 0` fallback row is missing, the implementation keeps the original matched rows instead of failing the whole plan
-
-## Outputs
-
-For each area, the calculator produces flat GeoJSON properties:
-
-- `bio_carbon_total_{nochange|planned}_{year}`
-- `ground_carbon_total_{nochange|planned}_{year}`
-- `bio_carbon_ha_{nochange|planned}_{year}`
-- `ground_carbon_ha_{nochange|planned}_{year}`
-- `area`
-- `natcode`
-
-The frontend-facing API responses also include the plan-level `forestry_scenario`.
-
-Reporting years are:
-
-- `current_year`
-- milestone years `2030..2080` in 5-year steps, filtered to years strictly greater than `current_year`
-
-If the service runs during calendar year `2026`, the reporting years are `2026`, `2030`, `2035`, ..., `2080`.
-
-## Calculation Flow
-
-### A) Geometry, land-use, and region preparation
-
-1. Parse features into a GeoDataFrame.
-2. Reproject to EPSG:3067.
-3. Repair invalid geometries with `buffer(0)` if possible.
-4. Resolve land-use shares and `soil_change_new_vegetation_pct`.
-5. Resolve `natcode` from `maakunta`.
-
-### B) Actual carbon stocks from source data
-
-Biomass actual stock source:
-
-- per segment, use `luke_mvmisegmentit_muuttujat_kokomaa.Carbon` from `2021`
-
-Soil actual stock source:
-
-- per segment, use the weighted soil raster stock from `hiilikartta_maaperanhiili_2023_tcha`
-
-These actual source stocks are the values to which the curve-derived scale factors are applied.
-
-### C) Existing-land future deltas from curve tables
-
-For each segment id inside the polygon:
-
-1. Fetch segment variables once, including `Age` and `Carbon`.
-2. Match the biomass row for the selected `Scen`.
-3. Match the soil row for the selected `Scen`.
-4. For forestry scenario `1` only, evaluate the cut-reset rule using `MaxCarbon` from the matched biomass row. Scenarios `2` and `3` skip this step.
-5. If the cut-reset rule fires, switch both the biomass row and the soil row to `InitAge = 0` and reset the curve position to `year0` at the 2021 data year.
-6. Compute the biomass curve scale factor from the 2021 curve point to the reporting year curve point, and multiply that factor by the actual segment `Carbon` value from 2021.
-7. Compute the soil curve scale factor from the 2023 curve point to the reporting year curve point, and multiply that factor by the actual segment soil raster value from 2023.
-8. Multiply the resulting per-hectare carbon stocks by segment area and convert them to `tCO2`.
-
-### D) Changed-land future deltas from annual coefficients
-
-The changed-land coefficient lookup has two independent axes:
-
-1. The plan polygon's region (`Maakunta`) is resolved once from the `maakunta.natcode` join described in section A. This is the "municipality/region multiplier" axis — each region has its own row set in `Hiilikartta_Kasvillisuuden_ja_maaperan_hiilensidonta_kayttotarkoitusluokittain_20260420.csv`.
-2. The feature's `zoning_code` is mapped to the table's short code (`Lyhenne`).
-
-With `(Maakunta, Lyhenne)` fixed, the four sequestration columns give annual rates for:
-
-- new open vegetation, vegetation part
-- new tree vegetation, vegetation part
-- new open vegetation, soil part
-- new tree vegetation, soil part
-
-Values are stored in `t_C/ha/yr` in the new table (previously `t_CO2/ha/yr`). The calculation multiplies them by `44/12` to convert to `tCO2/ha/yr` before they are applied.
-
-These coefficients are applied only to the changed-land share of the polygon. The land distribution itself still comes from the plan inputs (`landuse_new_open_vegetation`, `landuse_new_tree_vegetation`, `landuse_built`, `landuse_existing`). In other words, for a reporting year `year > current_year`:
-
-```
-changed_land_veg_delta(year) =
-    area_ha * (landuse_new_open_vegetation/100)   * rate_new_open_vegetation_veg   * (year - current_year)
-  + area_ha * (landuse_new_tree_vegetation/100)   * rate_new_tree_vegetation_veg   * (year - current_year)
-
-changed_land_soil_delta(year) =
-    area_ha * (landuse_new_open_vegetation/100)   * rate_new_open_vegetation_soil  * (year - current_year)
-  + area_ha * (landuse_new_tree_vegetation/100)   * rate_new_tree_vegetation_soil  * (year - current_year)
+```text
+offset(y) = Age − InitAge + (y − 2021)
 ```
 
-where every `rate_*` is the value from the matched `(Maakunta, Lyhenne)` row after the `t_C → tCO2` conversion.
+Clamp each lookup to the first or last available column if necessary. For example, a stand aged 53 in 2021 on an `InitAge = 50` row uses `year3` in 2021, `year5` in 2023 and `year62` in 2080. The year number is a position on the row.
 
-Powerline zoning codes (`ENsl`, `ENslja`) keep the special planned-tree biomass treatment. That special path now uses the selected forestry scenario and the same `InitAge` bucket logic, but with `Maingroup = 4`.
+### Ordinary biomass projection
 
-### E) Current-year parity and future planned/nochange formulas
+For each segment, scale its 2021 inventory by the change on its biomass curve `B`.
 
-For `current_year`:
+```text
+biomass(y) in tC/ha = Carbon × B(offset(y)) / B(offset(2021))
+```
 
-- `veg_planned(current_year) = veg_nochange(current_year)`
-- `soil_planned(current_year) = soil_nochange(current_year)`
+If the denominator is zero or negative, keep the measured stock constant. Without usable inventory carbon or a matched biomass curve, the segment contributes no ordinary biomass. Multiply the projected tC/ha by the segment hectares inside the feature and by `44/12`, then sum across segments.
 
-No changed-land annual coefficients, land-use scaling, or powerline planned-tree deltas are applied at `current_year`.
+### When the model infers a harvest
 
-For years after `current_year`:
+Only scenario 1 compares the 2021 inventory with the originally matched biomass row. The model requires a usable `Carbon` and `MaxCarbon` and both comparisons must pass.
 
-- `veg_nochange(year) = existing_biomass_stock_from_segment_carbon(year)`
-- `soil_nochange(year) = existing_soil_stock_from_2023_soil_raster(year)`
-- `veg_planned(year) = landuse_existing * veg_nochange(year) + changed_land_veg_rate * Δyears (+ powerline tree term)`
-- `soil_planned(year) = landuse_existing * soil_nochange(year) + new_vegetation * soil_retention * soil_2023_base + changed_land_soil_rate * Δyears`
+```text
+Carbon ≥ (2/3) × MaxCarbon
+Carbon ≥ 3 × B(offset(2021))
+```
 
-Per-hectare values are derived by dividing totals by polygon area in hectares.
+This is a modeling assumption. The inventory contains no observed harvest date. The rule treats 2021 as the point immediately before a cut and starts regrowth that same year. This can affect even the first reported stock.
 
-## API Metadata Returned to Frontend
+The switch requires an `InitAge = 0` row for **both** biomass and soil under the same key. If either is missing, keep the original matches. If both exist, set `offset(y) = y − 2021` on the two new rows.
 
-The selected `forestry_scenario` is returned:
+Use the regeneration row's **absolute** biomass at that offset. Its `year0` value is the residual after removal. Never multiply the pre-cut stock by the ratio of mature biomass to this small residual. For example, with 92.58 tC/ha in the inventory, a residual of 1.615 and `year59` of 97.78, the 2080 stock is **97.78 tC/ha**. The formula also works with a zero residual.
 
-- in the `POST /calculation` response
-- in `GET /calculation`
-- in `GET /plan`
-- in `GET /plan/external`
-- inside finished-report metadata blocks
+### Soil inside and outside forest
 
-This is plan-level metadata, not per-feature GeoJSON data.
+First sum the valid 2023 soil cells across the entire polygon. Call this stock `S2023`. For each segment `i` with a matched soil curve `Sᵢ`, let `S2023ᵢ` be the portion of that same baseline inside the segment. Both stocks below are in tCO₂.
+
+```text
+S2023           = Σ(cell tC/ha × overlap ha) × 44/12
+scaleᵢ(y)       = Sᵢ(offsetᵢ(y)) / Sᵢ(offsetᵢ(2023))
+soil_nochange(y) = S2023 + Σ S2023ᵢ × (scaleᵢ(y) − 1)
+```
+
+Adding only the change counts each portion of the baseline once. After a modeled harvest the 2023 denominator is `year2` on the regeneration soil row. Soil remains anchored to the raster even when biomass restarts.
+
+Use a scale of one where the 2023 curve value is non-positive or the segment, age, required attributes or soil curve are unavailable. A missing biomass match alone does not prevent a soil projection. On an undisturbed field with no matched forest, soil stays at its 2023 stock. The supplied rates describe newly established vegetation and provide no annual change for an unchanged field.
+
+## The planned calculation
+
+For the calculation year, copy both no-plan stocks. In later years the built share contributes zero, existing land follows its projected stocks, and new vegetation starts with the retained share of **2023** soil. The model distributes these shares proportionally over the feature.
+
+Use the `natcode` of the region with the largest overlap as integer `Maakunta` and the trimmed `zoning_code` as `Lyhenne`. The first matching row supplies four annual rates. If there is no match, all four rates are zero. The plan's construction and retention rules still apply.
+
+Let `A` be the feature area in hectares, `e` the existing fraction, `o` the new open fraction and `t` the new tree fraction. Divide the input percentages by 100. Convert each source rate to tCO₂/ha/year by multiplying by `44/12`. The rates `v_open` and `v_tree` apply to biomass, and `s_open` and `s_tree` to soil.
+
+```text
+years = reporting year − calculation year
+retention = 1 − soil_change_new_vegetation_pct / 100
+
+bio_planned(y)  = e × bio_nochange(y)
+                + A × years × (o × v_open + t × v_tree)
+
+soil_planned(y) = e × soil_nochange(y)
+                + (o + t) × retention × S2023
+                + A × years × (o × s_open + t × s_tree)
+```
+
+The annual terms use the full planned area of each new cover type, including parts without soil observations. The retention factor applies only to the inherited stock.
+
+**Powerlines.** For `ENsl` and `ENslja`, replace just the `A × years × t × v_tree` term with `t × Σ(segment ha × (P(years) − P(0))) × 44/12`. Select the biomass curve `P` using the forestry scenario, the segment's age bucket and `Maingroup = 4`. Read it from `year0` at plan start. Segments without a matching powerline curve contribute zero to this term. The open vegetation and soil terms are unchanged.
+
+### Worked example for a field
+
+Take one hectare of field without forest segments. Its 2023 soil raster averages 96 tC/ha. A plan calculated in 2026 assigns 55% to buildings, 8% to existing cover, 19% to new open vegetation and 18% to new tree cover. There is no additional soil loss on new vegetation. Both new cover types have a soil rate of 0.1 tC/ha/year.
+
+| Step | Calculation | Soil stock or uptake |
+| --- | --- | ---: |
+| 2026, both series | `96 × 44/12` | 352 tCO₂ |
+| 2080, no plan | Unchanged field | 352 tCO₂ |
+| Retained after construction | `352 × (0.08 + 0.19 + 0.18)` | 158.4 tCO₂ |
+| Uptake over 54 years | `54 × (0.19 + 0.18) × 0.1 × 44/12` | 7.326 tCO₂ |
+| 2080, with plan | `158.4 + 7.326` | **165.726 tCO₂** |
+
+## Reading the API fields
+
+The [API](../app/main.py) includes `forestry_scenario` at plan level and in finished report metadata. In a finished `GET /calculation` response, `data.areas` contains a GeoJSON feature per successful calculation and `data.totals` contains a single aggregate feature. `GET /plan` and `GET /plan/external` expose the report under `report_data`.
+
+| Example property | Meaning |
+| --- | --- |
+| `bio_carbon_total_nochange_2080` | Vegetation stock without the plan, in tCO₂ |
+| `ground_carbon_total_planned_2080` | Soil stock with the plan, in tCO₂ |
+| `ground_carbon_ha_planned_2080` | Planned soil stock divided by the full area in hectares, in tCO₂/ha |
+| `area` | Area in m². Individual features also include `area_ha`, `natcode` and the resolved percentages. |
+| `soil_valid_area_ha` | Hectares with valid 2023 soil measurements, including measured zeros |
+
+Both stock types have `total` and `ha` fields for each year and series. Add biomass and soil for the combined stock using the same unit, series and year.
+
+**Check coverage before interpreting a zero.** NoData and non-finite soil cells add neither stock nor coverage. Zero coverage means no valid observations. With partial coverage, only the measured part contributes to the baseline. The per-hectare denominator remains the full feature area. Compare `soil_valid_area_ha` with `area / 10000`. Older saved features may lack coverage, in which case the worker omits it from the aggregate too.
+
+**Check the feature count.** The worker can skip a timed-out feature or one that exhausts its retries. Compare the number of returned features with `total_indices`. Plan totals sum the returned stocks and coverage, while plan area is the geometric union. Overlapping features count their shared stock twice and their shared area once. Use non-overlapping features for plan totals.
+
+Stored reports keep their original values. Recalculate to apply a newer model or updated source tables.
+
+## Model files and checks
+
+The [loader](../app/utils/data_loader.py) reads three private semicolon-delimited files from `/app/data`. The API and worker load them at startup.
+
+| File | Contents |
+| --- | --- |
+| `Hiilikartta_Veg_20260415.csv` | Biomass keys, `InitAge`, `MaxCarbon` and `year0` through `year85` |
+| `Hiilikartta_Soil_20260415.csv` | Soil keys, `InitAge` and `year0` through `year85` |
+| `Hiilikartta_Kasvillisuuden_ja_maaperan_hiilensidonta_kayttotarkoitusluokittain_20260420.csv` | `Maakunta`, `Luokka_jarjestys`, `Luokka`, `Lyhenne` and the four annual rates below |
+
+| Cover | Biomass rate column | Soil rate column |
+| --- | --- | --- |
+| Open | `Uusi_avoin_kasvillisuus_kasvillisuuden_hiilensidonta_t_C` | `Uusi_avoin_kasvillisuus_maaperan_hiilensidonta_t_C` |
+| Tree | `Uusi_puustoinen_kasvillisuus_kasvillisuuden_hiilensidonta_t_C` | `Uusi_puustoinen_kasvillisuus_maaperan_hiilensidonta_t_C` |
+
+The curve tables must expose the same scenario IDs. They use decimal commas. Duplicate curve keys including `InitAge` keep the first row. The annual rate loader accepts comma and dot decimals, including mixed conventions within a column. Zero is valid. An empty table, extra fields, a missing rate column or an empty, malformed or non-finite rate fails loading before the table is cached.
+
+Regression checks cover [harvest timing and fallback](../tests/modules/calculator/test_forest_reset.py), [field stock and planned shares](../tests/modules/calculator/test_soil_stock.py), [raster boundaries](../tests/modules/db/test_gis.py) and [report delivery](../tests/api/main_test.py).

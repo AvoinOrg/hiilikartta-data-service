@@ -1,6 +1,6 @@
-# Carbon Calculation (Per Area) – New Model (Implemented)
+# Carbon calculation in 2025 (historical snapshot)
 
-This document describes the **current “new model” implementation** for calculating carbon estimates for an area reservation (one polygon feature). It is implemented in `app/calculator/calculator.py` and uses PostGIS for raster/segment aggregation.
+This page describes the 2025 implementation. Its references to current behavior and pending changes apply to that version. See [the 2026 calculation guide](calculation_2026_03.md) for the active inventory sources, forestry scenarios, soil coverage and planned land-use formulas.
 
 Terminology:
 

@@ -1,5 +1,8 @@
 import pytest
+from sqlalchemy.sql import text
+
 from app.db.gis import (
+    _build_segment_areas_and_raster_sum_query,
     _build_weighted_raster_sum_ha_by_segment_query,
     _build_weighted_raster_sum_ha_query,
     fetch_weighted_raster_sum_ha_by_segment_for_regions,
@@ -118,5 +121,43 @@ def test_build_weighted_raster_sum_ha_query_binds_grid_to_ha():
     assert "CAST(:grid_to_ha AS double precision)" in str(statement)
 
 
-# Add more test cases as needed to cover different scenarios,
-# including testing for exceptions and edge cases.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("simplify", [False, True])
+async def test_soil_keeps_partial_last_row_across_segment_boundary(simplify):
+    # The polygon extends 2 m past a 28 x 32 soil raster. Its first 1 m
+    # overlaps a segment, and its last 4 m overlap only part of cell row 32.
+    wkt = (
+        "POLYGON ((400255 6699500, 400450 6699500, 400450 6700000, "
+        "400255 6700000, 400255 6699500))"
+    )
+    query, params = _build_segment_areas_and_raster_sum_query(
+        "soil", f"('{wkt}'),('{wkt}')", 3067, simplify
+    )
+    # Shadow the source tables with synthetic rasters in a read-only query.
+    statement = text(f"""
+        WITH soil AS (
+            SELECT ST_AddBand(
+                ST_MakeEmptyRaster(28, 32, 400000, 6700000, 16, -16, 0, 0, 3067),
+                '32BF'::text, 96, 'NaN'::double precision
+            ) AS rast
+        ),
+        luke_mvmisegmentit_id_kokomaa AS (
+            SELECT ST_AddBand(
+                ST_MakeEmptyRaster(16, 32, 400000, 6700000, 16, -16, 0, 0, 3067),
+                '32BSI'::text, 7, 2147483647
+            ) AS rast
+        )
+        SELECT * FROM ({str(query).strip().rstrip(";")}) AS result
+        """)
+    async with get_async_context_gis_db() as session:
+        rows = (await session.execute(statement, params)).fetchall()
+
+    assert len(rows) == 4
+    for order_num, segment_id, biomass_ha, soil_tc, soil_ha in rows:
+        assert order_num in (1, 2)
+        assert segment_id in (7, None)
+        expected_ha = (1 if segment_id == 7 else 192) * 500 / 10000
+        assert soil_ha == pytest.approx(expected_ha)
+        assert soil_tc == pytest.approx(96 * expected_ha)
+        if segment_id == 7:
+            assert biomass_ha == pytest.approx(0 if simplify else expected_ha)

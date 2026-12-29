@@ -89,7 +89,6 @@ Authoritative list: `.env.template`. Highlights:
 
 Used by `app/db/gis.py` and described in `documentation/calculation_2026_03.md`:
 
-- `hiilikartta_kasvillisuudenhiili_2021_tcha`
 - `hiilikartta_maaperanhiili_2023_tcha`
 - `luke_mvmisegmentit_id_kokomaa`
 - `luke_mvmisegmentit_muuttujat_kokomaa`
@@ -111,13 +110,15 @@ Loaded from `app/utils/data_loader.py` and warmed into curve caches on API + wor
 - **Frontend responses include plan metadata**: `forestry_scenario` is returned at the response level and in finished-report metadata blocks.
 - **Final curve tables are single files**: the selected scenario comes from the `Scen` column in `Hiilikartta_Veg_20260415.csv` / `Hiilikartta_Soil_20260415.csv`; current shipped data exposes scenarios `1..3`.
 - **Biomass actual stock comes from segment data**: the latest calculation uses `luke_mvmisegmentit_muuttujat_kokomaa.Carbon` as the actual biomass stock source and for scenario-1 cut detection, not the vegetation raster.
-- **Soil actual stock comes from the 2023 raster**: the latest calculation scales per-segment weighted values from `hiilikartta_maaperanhiili_2023_tcha`.
+- **Scenario 1 cut reset** applies only when both `InitAge = 0` rows are available and both cut thresholds pass. The 2021 inventory precedes the inferred cut. Use absolute biomass in tC/ha from the reset row at clamped `year - 2021`, including a zero residual at `year0`. Keep soil scaling anchored to the 2023 raster at `year2`.
+- **Soil stock** starts with all valid 2023 raster cells in the polygon, including fields and unmatched segments. Add only the change from the 2023 anchor on matched forest. Report `soil_valid_area_ha` separately so valid zero and missing coverage remain distinguishable. Omit aggregate coverage when older features lack it.
+- **Changed-land rates** can mix comma and dot decimals. Reject empty tables and implicit CSV indexes. Validate all four annual coefficients before caching. Keep the 44/12 conversion in the calculator.
 - **Forecast years are capped at 2080**: the output years are `current_year` plus milestone years `2030..2080` that are strictly greater than `current_year`.
 - **GIS is the bottleneck**: prefer the throttled helpers in `app/db/gis.py` (they apply local + Redis semaphores and `statement_timeout`).
-- **Keep the soil raster bbox predicate**: the soil-by-segment lookup in `app/db/gis.py` relies on `ST_ConvexHull(r.rast) && sample_point` so PostgreSQL can use the existing raster GiST index.
+- **Raster joins** rely on non-overlapping tiles on aligned 16 m grids. Keep the GiST predicates on both rasters. Join by region and cell location because tile edges can differ. The one-cell clip buffer prevents omitted boundary cells. Weight soil against the original polygon in both modes and simplify only biomass by center inclusion.
 - **Simplified GIS SQL must use CAST binds**: when editing raw `text()` SQL for large-area/simplified queries, use `CAST(:param AS type)` instead of `:param::type` so SQLAlchemy + asyncpg bind correctly.
 - **Timeouts aren’t fatal to the whole plan**: single-feature GIS timeouts are skipped and calculation continues.
-- **Calculations log phase timings**: `CarbonCalculator.calculate()` now emits one summary line per calculation with natcode/segment/soil/curve/assembly timings; keep it aggregate-only, never per segment.
+- **Calculation timings** group the parallel region and raster work under `natcode_and_segment_fetch`. The other phases are `variables_fetch`, `curve_prep`, `segment_loop` and `final_assembly`. Keep a single aggregate summary per calculation.
 - **Keep module loggers non-propagating**: `app/utils/logger.py` should attach one `RichHandler` and set `propagate = False`, otherwise API/worker logs get duplicated by root logging.
 - **State DB schema is Alembic-managed**: update `app/db/models/*` + create migrations; don’t hand-edit `sql/state/create.sql` and expect it to be authoritative.
 - **Prod startup enforces migrations**: by default, prod containers refuse to start if the state DB is not at Alembic head (`STATE_DB_MIGRATION_MODE=check`). Set `STATE_DB_MIGRATION_MODE=upgrade` for the API container to run `alembic upgrade head` on startup.

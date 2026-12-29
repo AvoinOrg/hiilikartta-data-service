@@ -51,9 +51,9 @@ FastAPI docs: `GET /docs`
 
 ### Typical client flow
 
-1. Upload a plan to `POST /calculation ...`
-2. Poll `GET /calculation?id=...` until `calculation_status == FINISHED`
-3. Parse `data.totals` + `data.areas`
+1. Send a ZIP file in the multipart field `file` to `POST /calculation`. Pass `id` (a fresh UUID), `visible_id`, `name` and optionally `forestry_scenario` in the query string. Reusing an existing ID replaces its input and starts a fresh report unless it is already processing.
+2. Poll `GET /calculation?id=...` while the response is `202`. Stop on `206` (`ERROR`) or `200` (`FINISHED`).
+3. Check that the number of entries in `data.areas.features` matches `total_indices` before using `data.totals`. The worker can skip a feature after a timeout or repeated failures.
 
 Example (dev):
 
@@ -68,38 +68,21 @@ curl --compressed "http://localhost:8000/calculation?id=$PLAN_ID"
 
 ## Calculation model
 
-The latest implementation is documented in `documentation/calculation_2026_03.md`. Historical snapshots are in `documentation/calculation_2025.md` and `documentation/calculation_2024.md`. In short, for each polygon the calculator produces:
+Read the [calculation guide](documentation/calculation_2026_03.md) for formulas, accepted Finnish property names and a worked example. The [2025](documentation/calculation_2025.md) and [2024](documentation/calculation_2024.md) pages describe earlier versions.
 
-- biomass **base stock** from segment `Carbon` in `luke_mvmisegmentit_muuttujat_kokomaa` (2021),
-- soil **base stock** from the weighted soil raster `hiilikartta_maaperanhiili_2023_tcha`,
-- future **existing-land stocks** by scaling those source stocks with the final 2026 curve tables keyed by `Scen`,
-- future **deltas on changed land** from annual sequestration coefficients (CSV),
-- outputs for `nochange` vs `planned` scenarios for `current_year` and 2030..2080 (5y steps),
-- the stored plan-level `forestry_scenario` in frontend-facing responses and report metadata.
+A report shows **stocks** in tCO₂ and tCO₂/ha. Compare `planned` (Kaava) with `nochange` (Ilman kaavaa) for the same year. Both start at the same stock in the calculation year. The next points are the remaining five-year milestones from 2030 to 2080.
 
-### Input expectations (high level)
+- **Forest management** applies to both series. Choose managed forest (`1`, default), no logging (`2`) or recreational forest (`3`). Only the managed model can infer a 2021 harvest. It then uses absolute regrowth stocks from that year. The inventory has no observed harvest date.
+- **Soil** starts with every valid 2023 raster cell. Only matched forest changes relative to this baseline. An undisturbed field with no forest segments keeps its stock. Compare `soil_valid_area_ha` with `area / 10000` to distinguish measured zero from missing or partial observations.
+- **Construction** removes both stocks on the built share from the first future point. The existing share follows its no-plan projection. New vegetation retains its share of 2023 soil after the specified loss and adds annual uptake.
 
-From `documentation/calculation_2026_03.md`:
+### Feature inputs
 
-- `geometry`: polygon/multipolygon (input assumed EPSG:4326; reprojected for area math)
-- `zoning_code`: land-use code used for coefficient lookup
-- optional land-cover shares (percentages) and soil-change factor; see the doc for defaults and accepted aliases
+Upload polygons or multipolygons already in EPSG:4326. Include `zoning_code` for every feature. Supply all four [land-use shares](documentation/calculation_2026_03.md#inputs) as percentages adding to 100, or omit all four for 100% existing cover. The optional `soil_change_new_vegetation_pct` defaults to zero. The service calculates areas in EPSG:3067.
 
 ### Data inputs
 
-GIS DB (PostGIS) tables/rasters (see `documentation/calculation_2026_03.md` for details):
-
-- `hiilikartta_kasvillisuudenhiili_2021_tcha`
-- `hiilikartta_maaperanhiili_2023_tcha`
-- `luke_mvmisegmentit_id_kokomaa`
-- `luke_mvmisegmentit_muuttujat_kokomaa`
-- `maakunta` (`geom`, `natcode`)
-
-Notes:
-
-- the latest biomass calculation uses `luke_mvmisegmentit_muuttujat_kokomaa.Carbon` as the actual biomass stock source and for scenario-1 cut detection
-- the latest soil calculation uses the 2023 soil raster as the actual soil stock source
-- the vegetation raster remains available as a 2021 GIS source dataset, but it is not used directly in the latest biomass stock scaling path
+The active [GIS sources](documentation/calculation_2026_03.md#how-much-land-contributes) are the 2021 forest segment inventory (`luke_mvmisegmentit_id_kokomaa` and `luke_mvmisegmentit_muuttujat_kokomaa`), the 2023 soil raster (`hiilikartta_maaperanhiili_2023_tcha`) and the region table (`maakunta`).
 
 Runtime data files (loaded from `/app/data` by `app/utils/data_loader.py` and warmed into curve caches on API + worker startup). In production, `/app/data` is the private `${DATA_PATH}` bind mount configured in Dokploy:
 
@@ -117,11 +100,11 @@ GIS operations are intentionally throttled to protect the GIS DB:
 
 When the GIS DB is at capacity, jobs are re-enqueued later (`GisRetryLaterError`). If a single feature times out, the worker skips that feature and continues.
 
-Large plans switch to a simplified GIS aggregation path. When editing raw SQL in `app/db/gis.py`, prefer `CAST(:param AS type)` over `:param::type` so SQLAlchemy + `asyncpg` bind parameters correctly in worker queries.
+Above 5 ha, biomass uses whole cells with centers inside the polygon or on its boundary. Soil always uses exact overlap area. When editing raw SQL in `app/db/gis.py`, prefer `CAST(:param AS type)` over `:param::type` so SQLAlchemy + `asyncpg` bind parameters correctly in worker queries.
 
-The soil-by-segment soil-raster lookup is performance-sensitive: keep the explicit raster bbox predicate (`ST_ConvexHull(r.rast) && sample_point`) so PostgreSQL can use the existing raster GiST index.
+The soil and segment rasters must share the same 16 m grid, with non-overlapping tiles within each layer. Tile edges can differ between layers. Keep the raster bounding-box predicates (`ST_ConvexHull(r.rast) && g.geom`) for GiST index use.
 
-Each calculation logs one phase timing summary line with natcode, segment, soil-raster, curve-prep, segment-loop, and final-assembly timings.
+Each calculation logs one timing summary for the combined region and raster queries, segment variables, curve preparation, segment loop and final assembly.
 
 ## Running locally (Docker Compose)
 
@@ -129,6 +112,7 @@ Each calculation logs one phase timing summary line with natcode, segment, soil-
 
 - Docker Engine / Docker Desktop + Compose v2 (`docker compose`)
 - Access to a PostGIS **GIS DB** with the required datasets
+- The three private [model files](#data-inputs) in the checkout's `data/` directory. The API and worker validate these files on startup.
 
 One-time: create the external Docker network used by `docker-compose.dev.yml`:
 
@@ -240,10 +224,9 @@ It also configures common VS Code extensions for Python, Jupyter, Docker, and fo
 
 ## Tests
 
-Tests are few but cover the most important API flows:
-
-- `tests/api/main_test.py`: calculation lifecycle + output checks + retry/timeout behaviors
-- `tests/modules/db/test_gis.py`: smoke tests for GIS query helpers
+- [Calculator tests](tests/modules/calculator/) cover harvest timing, soil coverage, CSV rates, planned land use and aggregation.
+- [GIS tests](tests/modules/db/test_gis.py) cover raster queries, including partially covered cells across a forest boundary.
+- [API tests](tests/api/main_test.py) check the calculation lifecycle, outputs, retries and timeouts. The fixture calculations use 2026 as the reporting year. See [preparing test inputs](documentation/processing_gpkg_into_test_data.md).
 
 Running tests requires:
 

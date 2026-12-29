@@ -18,6 +18,10 @@ from app.db.gis import (
 )
 from app.utils.data_loader import (
     DEFAULT_FORESTRY_SCENARIO,
+    SEQUESTRATION_COL_SOIL_OPEN,
+    SEQUESTRATION_COL_SOIL_TREE,
+    SEQUESTRATION_COL_VEG_OPEN,
+    SEQUESTRATION_COL_VEG_TREE,
     get_available_forestry_scenarios,
     get_bm_curve_df,
     get_landuse_sequestration_df,
@@ -51,18 +55,12 @@ LANDUSE_ALIAS_COLS: Dict[str, List[str]] = {
     LANDUSE_EXISTING_COL: ["aiempi_maanpeite", "Aiempi_maanpeite"],
 }
 
+SOIL_VALID_AREA_COL = "soil_valid_area_ha"
 SOIL_CHANGE_NEW_VEG_PCT_COL = "soil_change_new_vegetation_pct"
 SOIL_CHANGE_NEW_VEG_PCT_ALIASES = [
     "Maaperan_muutos_uuden_kasvipeitteen_alueilla",
     "maaperan_muutos_uuden_kasvipeitteen_alueilla",
 ]
-
-SEQUESTRATION_COL_VEG_OPEN = "Uusi_avoin_kasvillisuus_kasvillisuuden_hiilensidonta_t_C"
-SEQUESTRATION_COL_VEG_TREE = (
-    "Uusi_puustoinen_kasvillisuus_kasvillisuuden_hiilensidonta_t_C"
-)
-SEQUESTRATION_COL_SOIL_OPEN = "Uusi_avoin_kasvillisuus_maaperan_hiilensidonta_t_C"
-SEQUESTRATION_COL_SOIL_TREE = "Uusi_puustoinen_kasvillisuus_maaperan_hiilensidonta_t_C"
 
 POWERLINE_ZONING_CODES = {"ENsl", "ENslja"}
 POWERLINE_BIOMASS_MAINGROUP = 4
@@ -625,6 +623,13 @@ class CarbonCalculator:
         # Merge the results
         # agg_results = {**sum_result.to_dict(), **weighted_averages}
         agg_results = {**sum_result.to_dict()}
+        # Older saved features have no coverage field. A partial set of
+        # coverage measurements cannot establish coverage for the whole plan.
+        if (
+            SOIL_VALID_AREA_COL in self.zone
+            and self.zone[SOIL_VALID_AREA_COL].notna().all()
+        ):
+            agg_results[SOIL_VALID_AREA_COL] = self.zone[SOIL_VALID_AREA_COL].sum()
         agg_results["geometry"] = self.zone.geometry.unary_union
         summed_gdf = gpd.GeoDataFrame([agg_results], geometry="geometry")
         summed_gdf["area"] = summed_gdf["geometry"].area
@@ -767,13 +772,21 @@ class CarbonCalculator:
             soil_segment_sum_by_order: Dict[int, Dict[int, float]] = {
                 order_num: {} for order_num in range(1, area_count + 1)
             }
-            for order_num, segment_id, area_ha, sum_weighted_ha in segment_and_soil_rows:
+            soil_base_2023_arr = np.zeros(area_count, dtype=np.float64)
+            soil_valid_area_ha = np.zeros(area_count, dtype=np.float64)
+            for row in segment_and_soil_rows:
+                order_num, segment_id, area_ha, soil_tc, soil_ha = row
                 order_int = int(order_num)
+                # All valid cells contribute once, including the unsegmented group.
+                if soil_tc is not None:
+                    soil_base_2023_arr[order_int - 1] += float(soil_tc) * c_to_co2
+                    soil_valid_area_ha[order_int - 1] += float(soil_ha)
+                if segment_id is None:
+                    continue
                 segment_int = int(segment_id)
                 segment_areas_by_order[order_int][segment_int] = float(area_ha)
-                soil_segment_sum_by_order[order_int][segment_int] = float(
-                    sum_weighted_ha or 0.0
-                )
+                if soil_tc is not None:
+                    soil_segment_sum_by_order[order_int][segment_int] = float(soil_tc)
 
             uniq_segment_ids: set[int] = set()
             for segment_areas in segment_areas_by_order.values():
@@ -796,6 +809,7 @@ class CarbonCalculator:
             calcs_df[LANDUSE_NEW_TREE_VEG_COL] = new_tree_pcts
             calcs_df[LANDUSE_EXISTING_COL] = existing_pcts
             calcs_df[SOIL_CHANGE_NEW_VEG_PCT_COL] = soil_change_new_veg_pcts
+            calcs_df[SOIL_VALID_AREA_COL] = soil_valid_area_ha
             calcs_df["natcode"] = natcodes
             calcs_df.set_crs(epsg=3067, inplace=True)
             calcs_df.set_geometry("geometry", inplace=True)
@@ -849,36 +863,11 @@ class CarbonCalculator:
                         coeff_row = sequestration_df.loc[key]
                         if isinstance(coeff_row, pd.DataFrame):
                             coeff_row = coeff_row.iloc[0]
-                        k_veg_open = _coerce_float(
-                            coeff_row.get(SEQUESTRATION_COL_VEG_OPEN)
-                        )
-                        k_veg_tree = _coerce_float(
-                            coeff_row.get(SEQUESTRATION_COL_VEG_TREE)
-                        )
-                        k_soil_open = _coerce_float(
-                            coeff_row.get(SEQUESTRATION_COL_SOIL_OPEN)
-                        )
-                        k_soil_tree = _coerce_float(
-                            coeff_row.get(SEQUESTRATION_COL_SOIL_TREE)
-                        )
-
-                        # Source values are t_C/ha/yr; downstream math expects tCO2/ha/yr.
-                        k_veg_open = (
-                            0.0 if k_veg_open is None else float(k_veg_open) * c_to_co2
-                        )
-                        k_veg_tree = (
-                            0.0 if k_veg_tree is None else float(k_veg_tree) * c_to_co2
-                        )
-                        k_soil_open = (
-                            0.0
-                            if k_soil_open is None
-                            else float(k_soil_open) * c_to_co2
-                        )
-                        k_soil_tree = (
-                            0.0
-                            if k_soil_tree is None
-                            else float(k_soil_tree) * c_to_co2
-                        )
+                        # The loader validates all four rates in tC/ha/yr.
+                        k_veg_open = coeff_row[SEQUESTRATION_COL_VEG_OPEN] * c_to_co2
+                        k_veg_tree = coeff_row[SEQUESTRATION_COL_VEG_TREE] * c_to_co2
+                        k_soil_open = coeff_row[SEQUESTRATION_COL_SOIL_OPEN] * c_to_co2
+                        k_soil_tree = coeff_row[SEQUESTRATION_COL_SOIL_TREE] * c_to_co2
 
                 veg_open_coeffs.append(k_veg_open)
                 veg_tree_coeffs.append(k_veg_tree)
@@ -909,8 +898,7 @@ class CarbonCalculator:
             n_years = years_arr.size
 
             veg_existing_mat = np.zeros((area_count, n_years), dtype=np.float64)
-            soil_existing_mat = np.zeros((area_count, n_years), dtype=np.float64)
-            soil_base_2023_arr = np.zeros(area_count, dtype=np.float64)
+            soil_existing_mat = np.repeat(soil_base_2023_arr[:, None], n_years, axis=1)
             veg_powerline_mat = np.zeros((area_count, n_years), dtype=np.float64)
 
             zoning_codes_by_order: Dict[int, str] = {
@@ -986,21 +974,22 @@ class CarbonCalculator:
                             )
                         )
                         selected_init_age, curve_info = biomass_match
-                        biomass_resets_to_year0 = cut_curve_applied
-
-                        if segment_carbon is not None:
-                            if biomass_resets_to_year0:
-                                biomass_base_offset = 0
-                                biomass_year_offsets = years_minus_base
-                            else:
-                                shift = age_base - selected_init_age
-                                biomass_base_offset = shift
-                                biomass_year_offsets = years_minus_base + shift
+                        if cut_curve_applied:
+                            # The 2021 inventory precedes the inferred cut. The reset
+                            # curve already gives post-harvest stocks in tC/ha.
+                            biomass_tcha = _curve_values_at_offsets(
+                                curve_info.series, years_minus_base
+                            )
+                            veg_existing_mat[order_idx] += (
+                                segment_area_ha_f * biomass_tcha * c_to_co2
+                            )
+                        elif segment_carbon is not None:
+                            shift = age_base - selected_init_age
                             biomass_curve_base = _curve_value_at_offset(
-                                curve_info.series, biomass_base_offset
+                                curve_info.series, shift
                             )
                             biomass_curve_years = _curve_values_at_offsets(
-                                curve_info.series, biomass_year_offsets
+                                curve_info.series, years_minus_base + shift
                             )
                             if biomass_curve_base > 0.0:
                                 biomass_scale = biomass_curve_years / biomass_curve_base
@@ -1013,45 +1002,24 @@ class CarbonCalculator:
                                 * c_to_co2
                             )
 
-                    if soil_match is not None:
+                    # Only matched soil changes relative to the polygon baseline.
+                    # Its exact weight is independent of simplified biomass area.
+                    soil_tc = soil_segment_sum_by_order[order_num].get(segment_id)
+                    if soil_match is not None and soil_tc is not None:
                         soil_init_age, soil_curve_info = soil_match
-                        soil_resets_to_year0 = bool(
-                            cut_curve_applied and soil_init_age == 0
+                        shift = 0 if cut_curve_applied else age_base - soil_init_age
+                        soil_curve_base = _curve_value_at_offset(
+                            soil_curve_info.series,
+                            shift + soil_raster_base_year - variables_base_year,
                         )
-                        soil_segment_sum = soil_segment_sum_by_order.get(
-                            order_num, {}
-                        ).get(segment_id)
-                        if soil_segment_sum is not None and segment_area_ha_f > 0:
-                            soil_carbon_2023_tcha = (
-                                float(soil_segment_sum) / segment_area_ha_f
-                            )
-                            soil_base_2023_arr[order_idx] += (
-                                segment_area_ha_f * soil_carbon_2023_tcha * c_to_co2
-                            )
-                            if soil_resets_to_year0:
-                                soil_base_offset = soil_raster_base_year - variables_base_year
-                                soil_year_offsets = years_minus_base
-                            else:
-                                shift = age_base - soil_init_age
-                                soil_base_offset = (
-                                    shift + (soil_raster_base_year - variables_base_year)
-                                )
-                                soil_year_offsets = years_minus_base + shift
-                            soil_curve_base = _curve_value_at_offset(
-                                soil_curve_info.series, soil_base_offset
-                            )
+                        if soil_curve_base > 0.0:
                             soil_curve_years = _curve_values_at_offsets(
-                                soil_curve_info.series, soil_year_offsets
+                                soil_curve_info.series, years_minus_base + shift
                             )
-                            if soil_curve_base > 0.0:
-                                soil_scale = soil_curve_years / soil_curve_base
-                            else:
-                                soil_scale = np.ones(n_years, dtype=np.float64)
                             soil_existing_mat[order_idx] += (
-                                segment_area_ha_f
-                                * soil_carbon_2023_tcha
-                                * soil_scale
+                                soil_tc
                                 * c_to_co2
+                                * (soil_curve_years / soil_curve_base - 1)
                             )
 
                     if not is_powerline:

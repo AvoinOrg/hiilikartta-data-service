@@ -304,123 +304,91 @@ def _build_segment_areas_and_raster_sum_query(
     crs_int: int,
     simplify_calcs: bool,
 ) -> tuple[Any, dict[str, float | int]]:
-    """Fused CTE producing per-(region, segment) area_ha and Σ(value*area_ha).
+    """Aggregate the aligned 16 m grids independently of their tile boundaries.
 
-    Scans the segment raster once, polygonizes pixels, and samples the
-    supplied per-hectare raster at each pixel — replacing a separate
-    segment-area query + weighted-sum query.
+    Soil always uses the exact intersection, including boundary cells without
+    a segment center in the polygon. Only biomass uses simplified cell counts.
     """
+    center_column = ""
+    biomass_area = "area_ha"
+    params: dict[str, float | int] = {"crs": crs_int}
     if simplify_calcs:
-        statement = text(f"""
-            WITH input_geoms AS (
-                SELECT
-                    idx AS order_num,
-                    ST_SetSRID(ST_GeomFromText(wkt), :crs) AS geom
-                FROM unnest(array[{wkt_list_str}]) WITH ORDINALITY AS indexed_wkt(wkt, idx)
-            ),
-            segment_pixels AS (
-                SELECT
-                    g.order_num,
-                    (p).val::int AS segment_id,
-                    ST_PointOnSurface((p).geom) AS sample_point
-                FROM luke_mvmisegmentit_id_kokomaa r
-                JOIN input_geoms g
-                    ON ST_Intersects(r.rast, g.geom)
-                CROSS JOIN LATERAL ST_PixelAsPolygons(
-                    ST_Clip(r.rast, g.geom, touched => FALSE),
-                    1,
-                    TRUE
-                ) AS p
-            ),
-            sampled AS (
-                SELECT
-                    sp.order_num,
-                    sp.segment_id,
-                    CAST(:grid_to_ha AS double precision) AS area_ha,
-                    COALESCE(rv.raster_value, 0.0)::double precision AS raster_value
-                FROM segment_pixels sp
-                LEFT JOIN LATERAL (
-                    SELECT ST_Value(r.rast, 1, sp.sample_point)::double precision AS raster_value
-                    FROM {raster_table} r
-                    WHERE ST_ConvexHull(r.rast) && sp.sample_point
-                      AND ST_Intersects(r.rast, sp.sample_point)
-                    LIMIT 1
-                ) rv ON TRUE
-            )
-            SELECT
-                order_num,
-                segment_id,
-                SUM(area_ha)::double precision AS area_ha,
-                SUM(raster_value * area_ha)::double precision AS sum_weighted_ha
-            FROM sampled
-            GROUP BY order_num, segment_id
-            ORDER BY order_num, segment_id;
-            """)
-        params: dict[str, float | int] = {"crs": crs_int, "grid_to_ha": GRID_TO_HA}
-    else:
-        statement = text(f"""
-            WITH input_geoms AS (
-                SELECT
-                    idx AS order_num,
-                    ST_SetSRID(ST_GeomFromText(wkt), :crs) AS geom
-                FROM unnest(array[{wkt_list_str}]) WITH ORDINALITY AS indexed_wkt(wkt, idx)
-            ),
-            segment_intersections AS (
-                SELECT
-                    g.order_num,
-                    (p).val::int AS segment_id,
-                    ST_Intersection((p).geom, g.geom) AS intersect_geom
-                FROM luke_mvmisegmentit_id_kokomaa r
-                JOIN input_geoms g
-                    ON ST_Intersects(r.rast, g.geom)
-                CROSS JOIN LATERAL ST_PixelAsPolygons(
-                    ST_Clip(r.rast, g.geom, touched => TRUE),
-                    1,
-                    TRUE
-                ) AS p
-            ),
-            segment_pixels AS (
-                SELECT
-                    si.order_num,
-                    si.segment_id,
-                    (
-                        ST_Area(si.intersect_geom) / 10000.0
-                    )::double precision AS area_ha,
-                    ST_PointOnSurface(si.intersect_geom) AS sample_point
-                FROM segment_intersections si
-                WHERE NOT ST_IsEmpty(si.intersect_geom)
-            ),
-            sampled AS (
-                SELECT
-                    sp.order_num,
-                    sp.segment_id,
-                    sp.area_ha,
-                    COALESCE(rv.raster_value, 0.0)::double precision AS raster_value
-                FROM segment_pixels sp
-                LEFT JOIN LATERAL (
-                    SELECT ST_Value(
-                        r.rast,
-                        1,
-                        sp.sample_point
-                    )::double precision AS raster_value
-                    FROM {raster_table} r
-                    WHERE ST_ConvexHull(r.rast) && sp.sample_point
-                      AND ST_Intersects(r.rast, sp.sample_point)
-                    LIMIT 1
-                ) rv ON TRUE
-                WHERE sp.area_ha > 0
-            )
-            SELECT
-                order_num,
-                segment_id,
-                SUM(area_ha)::double precision AS area_ha,
-                SUM(raster_value * area_ha)::double precision AS sum_weighted_ha
-            FROM sampled
-            GROUP BY order_num, segment_id
-            ORDER BY order_num, segment_id;
-            """)
-        params = {"crs": crs_int}
+        center_column = """
+            , CASE WHEN ST_Covers(g.geom, ST_Centroid(c.cell))
+                   THEN CAST(:grid_to_ha AS double precision)
+                   ELSE 0.0 END AS center_area_ha
+        """
+        biomass_area = "center_area_ha"
+        params["grid_to_ha"] = GRID_TO_HA
 
+    statement = text(f"""
+        WITH regions AS (
+            SELECT
+                idx AS order_num,
+                ST_SetSRID(ST_GeomFromText(wkt), :crs) AS geom
+            FROM unnest(array[{wkt_list_str}]) WITH ORDINALITY AS indexed_wkt(wkt, idx)
+        ),
+        -- Clip one cell beyond the boundary. Even touched => TRUE can
+        -- omit the last partial row. Only the original geometry is weighted.
+        input_geoms AS (
+            SELECT order_num, geom, ST_Buffer(geom, 16) AS clip_geom
+            FROM regions
+        ),
+        segment_pixels AS (
+            SELECT g.order_num, p.val::int AS segment_id, p.geom AS cell
+            FROM luke_mvmisegmentit_id_kokomaa r
+            JOIN input_geoms g
+                ON ST_ConvexHull(r.rast) && g.geom
+               AND ST_Intersects(r.rast, g.geom)
+            CROSS JOIN LATERAL ST_PixelAsPolygons(
+                ST_Clip(r.rast, g.clip_geom, touched => TRUE), 1, TRUE
+            ) p
+        ),
+        soil_pixels AS (
+            SELECT g.order_num, p.val AS soil_tcha, p.geom AS cell
+            FROM {raster_table} r
+            JOIN input_geoms g
+                ON ST_ConvexHull(r.rast) && g.geom
+               AND ST_Intersects(r.rast, g.geom)
+            CROSS JOIN LATERAL ST_PixelAsPolygons(
+                ST_Clip(r.rast, g.clip_geom, touched => TRUE), 1, TRUE
+            ) p
+            WHERE p.val > '-Infinity'::double precision
+              AND p.val < 'Infinity'::double precision
+        ),
+        cells AS (
+            SELECT
+                COALESCE(s.order_num, f.order_num) AS order_num,
+                COALESCE(s.cell, f.cell) AS cell,
+                f.segment_id,
+                s.soil_tcha
+            FROM soil_pixels s
+            FULL JOIN segment_pixels f
+                ON f.order_num = s.order_num
+               AND ST_XMin(f.cell) = ST_XMin(s.cell)
+               AND ST_YMin(f.cell) = ST_YMin(s.cell)
+        ),
+        weighted AS MATERIALIZED (
+            SELECT
+                c.order_num, c.segment_id, c.soil_tcha,
+                CASE WHEN ST_Covers(g.geom, c.cell) THEN ST_Area(c.cell)
+                     ELSE ST_Area(ST_Intersection(c.cell, g.geom))
+                END / 10000.0 AS area_ha
+                {center_column}
+            FROM cells c
+            JOIN input_geoms g USING (order_num)
+        )
+        SELECT
+            order_num,
+            segment_id,
+            SUM({biomass_area}) AS area_ha,
+            SUM(soil_tcha * area_ha) AS sum_weighted_ha,
+            SUM(area_ha) FILTER (WHERE soil_tcha IS NOT NULL) AS soil_area_ha
+        FROM weighted
+        WHERE area_ha > 0
+        GROUP BY order_num, segment_id
+        ORDER BY order_num, segment_id;
+        """)
     return statement, params
 
 
@@ -431,11 +399,10 @@ async def fetch_segment_areas_and_raster_sum_for_regions(
     db_session: Optional[AsyncSession] = None,
     simplify_calcs: bool = False,
 ):
-    """Return per-(region, segment) (area_ha, Σ(raster_value * area_ha)) in one query.
+    """Return region, nullable segment, biomass ha, soil tC and valid soil ha.
 
-    Replaces paired calls to `fetch_segment_areas_ha_for_regions` and
-    `fetch_weighted_raster_sum_ha_by_segment_for_regions` when both are
-    needed for the same regions (e.g. soil carbon).
+    The null segment group covers soil outside the segment raster. A segment
+    without valid soil still contributes its biomass area.
     """
     crs_int = int(crs)
 

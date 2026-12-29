@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Iterable
 
+import numpy as np
 import pandas as pd
 
 from app.utils.logger import get_logger
@@ -15,6 +16,19 @@ SOIL_CURVE_FILE = data_path / "Hiilikartta_Soil_20260415.csv"
 LANDUSE_SEQUESTRATION_FILE = (
     data_path
     / "Hiilikartta_Kasvillisuuden_ja_maaperan_hiilensidonta_kayttotarkoitusluokittain_20260420.csv"
+)
+SEQUESTRATION_COL_VEG_OPEN = "Uusi_avoin_kasvillisuus_kasvillisuuden_hiilensidonta_t_C"
+SEQUESTRATION_COL_VEG_TREE = (
+    "Uusi_puustoinen_kasvillisuus_kasvillisuuden_hiilensidonta_t_C"
+)
+SEQUESTRATION_COL_SOIL_OPEN = "Uusi_avoin_kasvillisuus_maaperan_hiilensidonta_t_C"
+SEQUESTRATION_COL_SOIL_TREE = "Uusi_puustoinen_kasvillisuus_maaperan_hiilensidonta_t_C"
+
+SEQUESTRATION_RATE_COLUMNS = (
+    SEQUESTRATION_COL_VEG_OPEN,
+    SEQUESTRATION_COL_VEG_TREE,
+    SEQUESTRATION_COL_SOIL_OPEN,
+    SEQUESTRATION_COL_SOIL_TREE,
 )
 CURVE_KEY_COLUMNS = [
     "Scen",
@@ -88,18 +102,39 @@ def load_soil_curves() -> None:
 
 def load_landuse_sequestration():
     global landuse_sequestration_df
-    landuse_sequestration_df = pd.read_csv(
+    df = pd.read_csv(
         LANDUSE_SEQUESTRATION_FILE,
         sep=";",
         encoding="utf-8-sig",
+        dtype=str,
     )
-    landuse_sequestration_df["Maakunta"] = landuse_sequestration_df["Maakunta"].astype(
-        int
-    )
-    landuse_sequestration_df["Lyhenne"] = landuse_sequestration_df["Lyhenne"].astype(
-        str
-    )
-    landuse_sequestration_df.set_index(["Maakunta", "Lyhenne"], inplace=True)
+    if df.empty:
+        raise ValueError(f"{LANDUSE_SEQUESTRATION_FILE} has no data rows")
+    # Pandas treats extra fields in the first record as an implicit index,
+    # shifting every rate into the wrong column even if the values are numeric.
+    if not isinstance(df.index, pd.RangeIndex):
+        raise ValueError(
+            f"{LANDUSE_SEQUESTRATION_FILE} has more fields than the header "
+            "in its first data row"
+        )
+    df.columns = df.columns.str.strip()
+    for col in SEQUESTRATION_RATE_COLUMNS:
+        if col not in df:
+            raise ValueError(f"{LANDUSE_SEQUESTRATION_FILE} is missing {col}")
+        # A single coefficient column can contain both decimal conventions.
+        rates = pd.to_numeric(
+            df[col].str.strip().str.replace(",", ".", regex=False), errors="coerce"
+        )
+        invalid = ~np.isfinite(rates)
+        if invalid.any():
+            raise ValueError(
+                f"Invalid rate in {LANDUSE_SEQUESTRATION_FILE}, "
+                f"column {col}, row {invalid.argmax() + 2}"
+            )
+        df[col] = rates
+    df["Maakunta"] = df["Maakunta"].astype(int)
+    df["Lyhenne"] = df["Lyhenne"].str.strip()
+    landuse_sequestration_df = df.set_index(["Maakunta", "Lyhenne"])
 
 
 def get_bm_curve_df() -> pd.DataFrame:
