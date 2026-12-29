@@ -11,6 +11,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
+from app.config import get_settings
 from app.db.gis import (
     fetch_natcode_for_regions,
     fetch_segment_areas_and_raster_sum_for_regions,
@@ -406,6 +407,39 @@ def _segment_carbon_to_total_co2(segment_area_ha: float, carbon_tcha: float) -> 
     return float(segment_area_ha) * float(carbon_tcha) * c_to_co2
 
 
+async def _fetch_region_and_raster_rows(wkt_list: List[str], simplify_calcs: bool):
+    def fetch_raster():
+        return fetch_segment_areas_and_raster_sum_for_regions(
+            "hiilikartta_maaperanhiili_2023_tcha",
+            wkt_list,
+            crs,
+            simplify_calcs=simplify_calcs,
+        )
+
+    # Both throttles fail fast. With a single slot, concurrent queries for
+    # the same feature would force each other to retry on every attempt.
+    settings = get_settings()
+    if (
+        min(settings.gis_local_max_concurrent, settings.gis_distributed_max_concurrent)
+        < 2
+    ):
+        regions = await fetch_natcode_for_regions(wkt_list, crs)
+        return regions, await fetch_raster()
+
+    tasks = (
+        asyncio.create_task(fetch_natcode_for_regions(wkt_list, crs)),
+        asyncio.create_task(fetch_raster()),
+    )
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        # Release the sibling's slot before propagating the original worker error.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 def warm_calculation_cache() -> None:
     bm_curves_df = get_bm_curve_df()
     soil_curves_df = get_soil_curve_df()
@@ -736,14 +770,8 @@ class CarbonCalculator:
                 soil_change_new_veg_pcts.append(float(soil_change_pct))
 
             phase_started_at = perf_counter()
-            natcode_rows, segment_and_soil_rows = await asyncio.gather(
-                fetch_natcode_for_regions(wkt_list, crs),
-                fetch_segment_areas_and_raster_sum_for_regions(
-                    "hiilikartta_maaperanhiili_2023_tcha",
-                    wkt_list,
-                    crs,
-                    simplify_calcs=self.simplify_calcs,
-                ),
+            natcode_rows, segment_and_soil_rows = await _fetch_region_and_raster_rows(
+                wkt_list, self.simplify_calcs
             )
             phase_timings.append(
                 ("natcode_and_segment_fetch", perf_counter() - phase_started_at)

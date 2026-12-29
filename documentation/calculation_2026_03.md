@@ -54,6 +54,8 @@ The [GIS query](../app/db/gis.py) uses two aligned 16 m raster grids in EPSG:306
 | `hiilikartta_maaperanhiili_2023_tcha` | Supplies 2023 soil stock in tC/ha, including land outside forest segments. |
 | `maakunta` | Selects the region for new vegetation rates by greatest intersection area. |
 
+The worker looks up the region and reads the rasters in sequence when either [GIS concurrency limit](../README.md#operational-behavior-gis-throttling) is one. With at least two slots configured at both levels, it runs the two queries in parallel. Both paths use the same area and stock calculations.
+
 The query clips each grid with a one-cell margin to avoid dropping partially covered rows, joins cells by feature and grid coordinates, and measures overlap against the original geometry. A cell can contribute soil without a forest segment, or biomass without a valid soil sample.
 
 - **Soil** always uses the exact area inside the polygon, including partial cells.

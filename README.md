@@ -98,6 +98,8 @@ GIS operations are intentionally throttled to protect the GIS DB:
 - distributed (cross-process) semaphore via Redis: `GIS_DISTRIBUTED_MAX_CONCURRENT`, `GIS_SLOT_TTL`
 - Postgres `statement_timeout`: `GIS_STATEMENT_TIMEOUT_SECONDS`
 
+Each feature needs a region lookup and a raster query. If either concurrency limit is one, the worker completes the region lookup before starting the raster query. When both limits allow at least two operations, the queries run in parallel.
+
 When the GIS DB is at capacity, jobs are re-enqueued later (`GisRetryLaterError`). If a single feature times out, the worker skips that feature and continues.
 
 Above 5 ha, biomass uses whole cells with centers inside the polygon or on its boundary. Soil always uses exact overlap area. When editing raw SQL in `app/db/gis.py`, prefer `CAST(:param AS type)` over `:param::type` so SQLAlchemy + `asyncpg` bind parameters correctly in worker queries.
